@@ -1,0 +1,118 @@
+name: "Build FFmpeg (TS concat + M4A extract, musl static) on Ubuntu ARM"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout FFmpeg source
+        uses: actions/checkout@v4
+        with:
+          repository: FFmpeg/FFmpeg
+          fetch-depth: 1
+          ref: master
+
+      - name: Install minimal dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            musl-tools \
+            pkg-config \
+            yasm \
+            nasm
+
+      - name: Setup environment
+        run: |
+          echo "FFMPEG_VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo 'git-master')" >> $GITHUB_ENV
+          echo "BUILD_DATE=$(date +'%Y%m%d')" >> $GITHUB_ENV
+          mkdir -p build_output
+
+      # ------------------------------------------------------------------
+      # 关键改动：--disable-everything 精简构建
+      # 只开启合并 TS / 提取 M4A 所需的最小集合
+      # ------------------------------------------------------------------
+      - name: Configure FFmpeg (TS concat + M4A extract only)
+        run: |
+          ./configure \
+            --prefix=$(pwd)/build_output \
+            --cc=musl-gcc \
+            --cxx=musl-g++ \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-ffplay \
+            --enable-ffmpeg \
+            --enable-ffprobe \
+            --disable-everything \
+            --enable-protocol=file,pipe,concat \
+            --enable-demuxer=mpegts,aac,mov \
+            --enable-muxer=mpegts,ipod,mp4,mov \
+            --enable-parser=aac,h264 \
+            --enable-decoder=aac,h264 \
+            --enable-bsf=aac_adtstoasc \
+            --enable-network \
+            --enable-asm \
+            --enable-neon \
+            --enable-runtime-cpudetect \
+            --extra-cflags="-static -O3 -march=armv8-a" \
+            --extra-ldflags="-static"
+
+      - name: Build FFmpeg
+        run: |
+          make -j$(nproc)
+          make install
+
+      - name: Strip binaries
+        run: |
+          strip --strip-all build_output/bin/ffmpeg
+          strip --strip-all build_output/bin/ffprobe
+
+      - name: Verify binary
+        run: |
+          file build_output/bin/ffmpeg
+          (ldd build_output/bin/ffmpeg || echo "(statically linked)") 
+          ./build_output/bin/ffmpeg -hide_banner -version
+          ls -lh build_output/bin/ffmpeg build_output/bin/ffprobe
+
+      - name: Create usage README
+        run: |
+          cat > USAGE.txt << 'EOF'
+          FFmpeg (ARM64 musl static) - Focused Build
+          ==========================================
+          Components: mpegts demux/mux, aac, ipod/mp4 muxers,
+                      concat protocol, aac_adtstoasc BSF
+
+          [1] Merge TS files (concat protocol)
+              ffmpeg -i "concat:part1.ts|part2.ts|part3.ts" -c copy output.ts
+
+          [2] Merge TS files (concat demuxer, safer)
+              printf "file '%s'\n" part*.ts > list.txt
+              ffmpeg -f concat -safe 0 -i list.txt -c copy output.ts
+
+          [3] Extract M4A audio (copy)
+              ffmpeg -i input.ts -vn -c:a copy -bsf:a aac_adtstoasc output.m4a
+
+          [4] Merge + extract M4A in one step
+              ffmpeg -i "concat:part1.ts|part2.ts" -vn -c:a copy \
+                  -bsf:a aac_adtstoasc output.m4a
+          EOF
+
+      - name: Package artifact
+        run: |
+          cd build_output/bin
+          tar -czf ffmpeg-ts-m4a-arm64-musl-static.tar.gz ffmpeg ffprobe
+          cd ../..
+          sha256sum build_output/bin/ffmpeg-ts-m4a-arm64-musl-static.tar.gz > checksum.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-ts-m4a-arm64-musl-static
+          path: |
+            build_output/bin/ffmpeg-ts-m4a-arm64-musl-static.tar.gz
+            checksum.txt
+            USAGE.txt
+          retention-days: 90
